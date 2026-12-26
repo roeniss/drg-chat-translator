@@ -11,8 +11,7 @@
 | Mark in front of translations | None | Optional, e.g. `[AutoTranslate]` ² |
 | Translations in progress when F9 turns it off | May still appear | Dropped |
 | Your messages occasionally left untranslated | Happens | Fixed |
-| Claude Haiku 5.5 | Not supported | Supported ³ |
-| Claude answering a message instead of translating it | Not handled | Prevented |
+| Claude Haiku 5.5 | Works, but English remarks may end up in translations | No remarks ³ |
 | `ggs` `gg wp` `glhf` `r` `rdy` `nt` | Skipped | Translated |
 | `hi` `hello` | Translated | Skipped |
 | These glossary rules | Others' messages only | Your messages too |
