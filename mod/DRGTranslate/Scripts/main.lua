@@ -42,6 +42,7 @@ local State = {
     seen_senders   = {},
     last_alive_at  = 0,
     local_sends    = {},
+    chat_box_cue   = false,
     display_ok     = nil,
     display_reason = "",
     relay_queue    = {},
@@ -335,6 +336,17 @@ local function send_chat(sender, text, sender_type)
     return true
 end
 
+--- Mark a translation so that readers can tell it from what a person typed.
+local function with_prefix(text)
+    return (Cfg.translation_prefix or "") .. text
+end
+
+--- A translation from someone else running this mod with the same mark.
+local function has_prefix(text)
+    local prefix = U.trim(Cfg.translation_prefix or "")
+    return prefix ~= "" and text:sub(1, #prefix) == prefix
+end
+
 --- 行頭の "Karl: " から名前を取り出す。無ければ nil。
 local function quoted_sender(text)
     local name = text:match("^([^:]+):%s")
@@ -349,6 +361,7 @@ local function broadcast_relay(text)
     if text == nil or text == "" then return false end
 
     if Cfg.host_relay.method == "gamemsg" then
+        text = with_prefix(text)
         remember_own(text, "")
         return display_via_gamestate(text)
     end
@@ -359,7 +372,7 @@ local function broadcast_relay(text)
         sender = original
         text = text:gsub("^[^:]+:%s*", "", 1)
     end
-    return send_chat(sender, text, 0)
+    return send_chat(sender, with_prefix(text), 0)
 end
 
 --- 他人（別のホスト）が流した中継行か。
@@ -377,7 +390,7 @@ end
 --- 中継行を順番待ちに入れる。1行ずつ間隔を空けて送るため、ここでは送らない。
 local function queue_relay(lines)
     if not State.enabled then return end
-    U.log_once("relay", "Relaying as host (translations of what others say go to everyone's chat). "
+    U.log_once("relay", "Relaying (translations of what others say go to everyone's chat). "
           .. "To stop, set DRGT_RELAY_ENABLED=false in settings.ini")
     local max_queue = Cfg.host_relay.max_queue or 12
     for _, line in ipairs(lines) do
@@ -409,8 +422,8 @@ end
 local function request_outgoing(sender, text)
     U.dbg("outgoing detected: %s", text)
     IPC.request("out", sender, text, function(_, outtext)
-        if outtext == "" then return end
-        U.in_game_thread(function() send_chat(sender, outtext, 0) end)
+        if outtext == "" or not State.enabled then return end
+        U.in_game_thread(function() send_chat(sender, with_prefix(outtext), 0) end)
     end)
 end
 
@@ -418,13 +431,17 @@ end
 --- 受信を訳すか・中継するかは bridge が settings.ini に従って決める
 --- （DRGT_INCOMING_ENABLED / DRGT_RELAY_ENABLED）。ここでは「ホストか」だけを伝える
 local function request_incoming(sender, text)
-    local relay = is_host() and player_count() ~= 1
+    local host = is_host()
+    local relay = player_count() ~= 1 and (host or Cfg.host_relay.as_client == true)
     U.dbg("incoming: [%s] %s (relay=%s)", sender, text, tostring(relay))
     IPC.request("in", sender, text, function(_, outtext, relay_lines)
-        U.in_game_thread(function()
-            if outtext ~= "" then display_line(outtext) end
-        end)
-        if relay_lines and #relay_lines > 0 then queue_relay(relay_lines) end
+        if not State.enabled then return end
+        local relayed = relay_lines ~= nil and #relay_lines > 0
+        -- A client would see the same translation twice: privately and as the relay line
+        if outtext ~= "" and (host or not relayed) then
+            U.in_game_thread(function() display_line(outtext) end)
+        end
+        if relayed then queue_relay(relay_lines) end
     end, nil, relay)
 end
 
@@ -508,7 +525,7 @@ local function on_incoming(Context, MsgParam)
 
         if take_own_echo(sender, text) then return end
 
-        if is_relay_line(sender, text) then
+        if has_prefix(text) or is_relay_line(sender, text) then
             U.dbg("relay line, not translating: %s", text)
             return
         end
@@ -539,6 +556,14 @@ local function on_incoming(Context, MsgParam)
     if not ok then U.dbg("on_incoming error: %s", tostring(err)) end
 end
 
+--- The chat box calls GetChatSenderType on this PC right before it sends (Enter, not empty).
+--- As a client, Server_NewMessage runs only on the host's PC, so on_outgoing never fires here.
+local function on_chat_box_send()
+    if not State.enabled then return end
+    State.local_sends[#State.local_sends + 1] = State.now
+    State.chat_box_cue = true
+end
+
 --- ⚠ このフックでは FString 引数(Sender/Text)に絶対に触らないこと。
 local function on_outgoing(Context)
     if State.sending then return end
@@ -548,6 +573,11 @@ local function on_outgoing(Context)
         local pc = Context:get()
         if not is_local_controller(pc) then return end
         State.pc = pc
+        -- When hosting, both hooks fire for one message: count it once
+        if State.chat_box_cue then
+            State.chat_box_cue = false
+            return
+        end
         State.local_sends[#State.local_sends + 1] = State.now
     end)
 
@@ -659,6 +689,7 @@ local function init()
 
     safe_hook("/Script/FSD.FSDGameState:ClientNewMessage", on_incoming)
     safe_hook("/Script/FSD.FSDPlayerController:Server_NewMessage", on_outgoing)
+    safe_hook("/Script/FSD.FSDPlayerState:GetChatSenderType", on_chat_box_send)
 
     if type(RegisterKeyBind) == "function" and Key and Cfg.hotkey and Key[Cfg.hotkey.toggle] then
         RegisterKeyBind(Key[Cfg.hotkey.toggle], function()

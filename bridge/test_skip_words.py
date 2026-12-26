@@ -40,14 +40,21 @@ def _spy(b) -> list[list[str]]:
     return calls
 
 
-@pytest.mark.parametrize("text", ["gg", "GG!", "gg?", "GG!!", "ggs", "GGS", "GGs!", "gg wp", "GG WP!", "ggwp",
-                                  "glhf", "r", "r?", "R?", "rdy?", "nt", "NT!"])
+@pytest.mark.parametrize("text", ["gg", "GG!", "gg?", "GG!!", "hi", "Hello!"])
 @pytest.mark.parametrize("host", [False, True])
 def test_skip_words_are_not_translated_or_relayed(bridge, text, host) -> None:
     """同梱の用語集の「訳さない語」は、API を呼ばず、表示も中継もしないこと。"""
     calls = _spy(bridge)
     _, shown, relayed = bridge.translate_incoming(text, relay=host)
     assert (shown, relayed, calls) == ("", {}, [])
+
+
+@pytest.mark.parametrize("text", ["ggs", "GGs!", "gg wp", "ggwp", "glhf", "r", "R?", "rdy?", "nt", "NT!"])
+def test_short_forms_use_the_glossary_without_the_api(bridge, text) -> None:
+    """Everything except gg is shown and relayed, from the bundled glossary only."""
+    calls = _spy(bridge)
+    _, shown, relayed = bridge.translate_incoming(text, relay=True)
+    assert shown and set(relayed) == {"ja", "ko", "zh"} and calls == []
 
 
 @pytest.mark.parametrize("text", ["bugs from the left side", "gg go again"])
@@ -71,7 +78,7 @@ def test_empty_translation_for_one_language(tmp_path) -> None:
 def test_skip_word_is_logged_on_screen_only(bridge, read_out, caplog) -> None:
     """訳さない語が届いたことは画面に出す（本文を含むので、ファイルには残さない印を付ける）。"""
     with caplog.at_level(logging.INFO, logger="drgtl"):
-        bridge._do_incoming("1", "themuffin252", "r?", host=True)
+        bridge._do_incoming("1", "themuffin252", "gg", host=True)
     assert read_out(bridge)[-1][:2] == ["RES", "1"] and read_out(bridge)[-1][4] == ""
     records = [r for r in caplog.records if "themuffin252" in r.getMessage()]
     assert records and all(getattr(r, "chat", False) for r in records)

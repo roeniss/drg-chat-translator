@@ -25,16 +25,19 @@ M.incoming = {
     translate_game_messages = false,
 }
 
--- Relay (only while you host: push translations of others to everyone)
+-- Relay (push translations of others to everyone; by default only while you host)
 --
 -- For an English message it builds Japanese, Korean and Chinese - the
 -- speaker's own language is left out - and posts them all as a single chat
--- line. It does nothing while you are a client.
+-- line. As a client it works only with as_client = true.
 --
 -- Which languages, and the format of the line, are decided on the bridge side
 -- (DRGT_RELAY_* in settings.ini).
 -- (Turn the relay on or off with DRGT_RELAY_ENABLED in settings.ini.)
 M.host_relay = {
+    -- true: relay in rooms hosted by others too, under your own name
+    as_client = false,
+
     -- Delay between relayed lines (ms). Sending them all at once would flood
     -- the chat in an instant
     interval_ms = 700,
@@ -56,6 +59,9 @@ M.host_relay = {
     -- "gamemsg" : post as a system message via GameState:PostGameMessage
     method = "chat",
 }
+
+-- Put in front of every translation sent to the chat, e.g. "[AutoTranslate] "
+M.translation_prefix = ""
 
 -- Where translations are shown
 M.display = {

@@ -425,6 +425,7 @@ alone in other languages; never render it as オーバークロック or 改造)
 
 Watch for these meanings, which differ from everyday English:
 - "run" / "mission" = one playthrough of a mission, not physical running
+  — except as an order ("drop pod is here run", "RUN!"), where it means hurry or flee
 - "res" / "rez" = revive a downed player
 - "inc" = incoming
 - "down" / "dwarf down" = a teammate is incapacitated
@@ -608,7 +609,7 @@ class ClaudeProvider(LLMProvider):
     # effort を受け付ける（上の2つ以外は thinking を disabled にできる）
     _EFFORT_CAPABLE = (
         "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-        "claude-sonnet-5", "claude-sonnet-4-6",
+        "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5",
     ) + _THINKING_ALWAYS_ON
     # effort も thinking も送らない旧世代（知っているもの）
     _LEGACY = (
@@ -728,6 +729,16 @@ class ClaudeProvider(LLMProvider):
             params["betas"] = ["server-side-fallback-2026-07-01"]
             params["fallbacks"] = "default"
         return params
+
+    def translate(self, text: str, source: str | None, target: str) -> tuple[str, str]:
+        """Haiku 5.5 sometimes adds remarks to a plain reply, so ask it for JSON instead."""
+        if not self.model.startswith("claude-haiku-5-5"):
+            return super().translate(text, source, target)
+        raw = self._complete(self.system_prompt(source, [target], True), text, [target])
+        out = self._parse_json(raw, [target]).get(target)
+        if not out:
+            raise TranslationError(t("p.empty"))
+        return out, (source or detect_language(text))
 
     def _complete(self, system: str, user: str, json_targets: list[str] | None) -> str:
         client = self._get_client()
