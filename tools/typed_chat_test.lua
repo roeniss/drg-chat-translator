@@ -82,5 +82,40 @@ if f9 then
     pump(40)
     check(#mock.sent == before + 2, role .. ": F9 ON starts everything again", #mock.sent - before)
 end
+-- The polling loop runs on its own thread in the game: a line typed while it writes
+-- to the bridge must not get lost, and it must not touch the list of typed lines
+local real_open, typed = io.open, false
+io.open = function(path, mode)
+    if mode == "ab" and not typed then
+        typed = true
+        type_in_chat("二つ目の発言")
+    end
+    return real_open(path, mode)
+end
+before = #mock.sent
+type_in_chat("一つ目の発言")
+pump(40)
+io.open = real_open
+check(#mock.sent == before + 2, role .. ": a line typed during a write is not lost", #mock.sent - before)
+
+local on_loop_thread, later, touched = false, {}, 0
+local real_remove, real_execute = table.remove, ExecuteInGameThread
+ExecuteInGameThread = function(fn) if on_loop_thread then later[#later + 1] = fn else fn() end end
+table.remove = function(t, i)
+    if on_loop_thread and type(t[1]) == "number" then touched = touched + 1 end
+    return real_remove(t, i)
+end
+local cue = hook("/Script/FSD.FSDPlayerState:GetChatSenderType")
+if cue then cue(mock.Param({})) end
+for _ = 1, 70 do
+    on_loop_thread = true
+    for _, l in ipairs(mock.loops) do l.fn() end
+    on_loop_thread = false
+    local due = later
+    later = {}
+    for _, fn in ipairs(due) do fn() end
+end
+table.remove, ExecuteInGameThread = real_remove, real_execute
+check(cue ~= nil and touched == 0, role .. ": the loop leaves the typed lines alone", touched)
 print("typed_chat_test " .. role .. ": " .. failures .. " failure(s)")
 if failures > 0 then error("failed") end

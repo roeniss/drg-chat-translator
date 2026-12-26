@@ -54,8 +54,8 @@ from translate import (  # noqa: E402
     set_user_agent,
 )
 
-VERSION = "0.8.3"
-set_user_agent(f"DRGTranslate/{VERSION} (+https://github.com/astail/drg-chat-translator)")
+VERSION = "0.8.3-fork.1"
+set_user_agent(f"DRGTranslate/{VERSION}")
 log = logging.getLogger("drgtl")
 
 LLM_PROVIDERS = {"claude", "openai"}

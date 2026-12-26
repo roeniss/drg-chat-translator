@@ -16,7 +16,7 @@ local Cfg = require("config")
 local U   = require("util")
 local IPC = require("ipc")
 
-local MOD_VERSION = "0.8.3"
+local MOD_VERSION = "0.8.3-fork.1"
 local LOCAL_SEND_WINDOW_MS = 5000
 local OWN_ECHO_TTL_MS = 30000
 -- 中継行で訳と訳の間に入る区切り。bridge の DRGT_RELAY_SEPARATOR の既定値と同じ
@@ -300,7 +300,7 @@ end
 local function take_local_send()
     while #State.local_sends > 0 do
         local at = table.remove(State.local_sends, 1)
-        if (State.now - at) <= LOCAL_SEND_WINDOW_MS then return true end
+        if at and (State.now - at) <= LOCAL_SEND_WINDOW_MS then return true end
     end
     return false
 end
@@ -593,7 +593,7 @@ local function gc_own_sent()
         if #list == 0 then State.own_sent[text] = nil end
     end
     while #State.local_sends > 0
-            and (State.now - State.local_sends[1]) > LOCAL_SEND_WINDOW_MS do
+            and (State.now - (State.local_sends[1] or 0)) > LOCAL_SEND_WINDOW_MS do
         table.remove(State.local_sends, 1)
     end
     for name, expires_at in pairs(State.seen_senders) do
@@ -718,7 +718,9 @@ local function init()
             IPC.check_alive()
             IPC.beat(MOD_VERSION)
             IPC.expire_pending(State.now)
-            gc_own_sent()
+            -- The hooks change these lists on the game thread. Pruning them from this
+            -- thread at the same time broke local_sends, and typed lines were dropped
+            U.in_game_thread(gc_own_sent)
         end
     end)
 end
