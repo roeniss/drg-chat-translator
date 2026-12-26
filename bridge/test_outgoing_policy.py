@@ -34,3 +34,30 @@ def test_prefixes_and_length_come_from_settings(bridge) -> None:
 def test_disabled(bridge) -> None:
     bridge.cfg["outgoing"]["enabled"] = False
     assert bridge.outgoing_wanted("回復お願いします") is False
+
+
+def _any_language(bridge) -> None:
+    bridge.cfg["outgoing"].update(source="", min_length=1, targets=["ko", "ja", "en", "zh"])
+
+
+@pytest.mark.parametrize("text", ["헐", "네", "omgomg", "k", "了", "да"])
+def test_auto_source_takes_any_language_and_one_letter(bridge, text) -> None:
+    _any_language(bridge)
+    assert bridge.outgoing_wanted(text) is True
+
+
+@pytest.mark.parametrize("text", ["?", "...", "123", "/help"])
+def test_auto_source_still_skips_marks_and_commands(bridge, text) -> None:
+    _any_language(bridge)
+    assert bridge.outgoing_wanted(text) is False
+
+
+@pytest.mark.parametrize("text", ["gg", "hi", "Hello!", "Rock and Stone!"])
+def test_own_messages_follow_the_skip_words(bridge, text) -> None:
+    _any_language(bridge)
+    assert bridge.translate_outgoing(text) == ""
+
+
+def test_own_short_forms_use_the_glossary(bridge) -> None:
+    _any_language(bridge)
+    assert bridge.translate_outgoing("glhf").startswith("행운을 빌어")

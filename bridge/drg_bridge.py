@@ -811,6 +811,11 @@ class Bridge:
         pending: list[str] = []
         for target in targets:
             hit = self.glossary.lookup_outgoing(text, target)
+            if hit is None:
+                # The same rules as for what others say: gg is skipped, glhf has a fixed text
+                hit = self.glossary.lookup_incoming(text, target)
+            if hit == "":
+                return ""
             if hit:
                 results[target] = hit
             else:
@@ -822,7 +827,8 @@ class Bridge:
             except TranslationError as exc:
                 log.warning(t("b.out.failed"), ",".join(pending), exc)
 
-        translations = [results[t] for t in targets if results.get(t)]
+        translations = [results[t] for t in targets
+                        if results.get(t) and not same_phrase(results[t], text)]
         if not translations:
             # 訳が1つも無ければ、原文を付ける設定でも空を返す（原文だけをもう一度送らない）
             return ""
