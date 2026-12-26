@@ -1,6 +1,6 @@
 # DRG Chat Translator — fork
 
-**한국어** | [English](README.en.md)
+**한국어** | [English](README.en.md) | [日本語](README.ja.md) | [简体中文](README.zh.md) | [繁體中文](README.zh-TW.md) | [Русский](README.ru.md)
 
 ## [원본 저장소](https://github.com/astail/drg-chat-translator) (v0.8.3) 와 다른 점
 
