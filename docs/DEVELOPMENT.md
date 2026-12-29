@@ -25,7 +25,8 @@ exe を使わずにソースから動かす場合や、exe のビルド・リリ
   Deep Rock Galactic
   ├─ UE4SS ── DRGTranslate (Lua)
   │            ├─ AFSDGameState::ClientNewMessage      を hook  … 受信を横取り
-  │            └─ AFSDPlayerController::Server_NewMessage を hook … 送信を横取り
+  │            ├─ AFSDPlayerController::Server_NewMessage を hook … 下のフックが使えないときの予備（ホスト）
+  │            └─ AFSDPlayerState::GetChatSenderType     を hook … 自分が打った合図
   │                    ↕  %APPDATA%\DRGTranslate\*.txt （ファイルIPC）
   └─ bridge (Python) ── 言語判定 → 用語集 → 翻訳API → キャッシュ
 ```
@@ -88,7 +89,8 @@ warn(t("w.failed", err=exc))                   # {name} は kwargs で埋める
 | | |
 |---|---|
 | Deep Rock Galactic | Steam 版（Windows） |
-| [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS/releases) | v3.0.1 以降。インストーラで自動導入できます |
+| [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS/releases) | v4.0.0（インストーラが自動で入れます。古ければ更新します） |
+| Visual C++ ランタイム（x64） | 14.29 以上。古ければ[最新のもの](https://aka.ms/vc14/vc_redist.x64.exe)を入れてください（UE4SS v4.0.0 が使います） |
 | Python | 3.10 以降を推奨（`openai` が 3.10+ を要求。`deepl` / `claude` なら 3.9 でも可） |
 | 翻訳APIのキー | **必須**。DeepL / Claude / OpenAI のいずれか |
 
@@ -120,10 +122,6 @@ py -3 -m pip install openai        # provider を openai にする場合
 PowerShell をリポジトリのフォルダで開いて実行してください。
 
 ```powershell
-# UE4SS も一緒に入れる場合
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallUE4SS
-
-# UE4SS を既に入れている場合
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 # ゲームの場所を自動検出できないとき
@@ -133,12 +131,14 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -GamePath "G:\SteamLibrar
 インストーラは次のことをします。
 
 1. Steam のライブラリから Deep Rock Galactic を探す
-2. UE4SS の有無を確認（`-InstallUE4SS` なら GitHub から取得して `FSD\Binaries\Win64` へ展開）
+2. UE4SS が無ければ GitHub から取得して `FSD\Binaries\Win64` へ展開し、古ければ入れ替える
+   （[UE4SS の版と置き場所](INTERNALS.md#ue4ss-の版と置き場所)）
 3. `mod\DRGTranslate` を UE4SS の `Mods` 配下へコピーし、`mods.txt` に登録
 4. `settings.ini` を用意し、通信用フォルダ `%APPDATA%\DRGTranslate` を作成
 
 アンインストールは `-Uninstall` を付けて実行してください。MOD と入れ直しのときの控え
 （`DRGTranslate.bak`）を消し、`mods.txt` から行を外します（元の内容は `mods.txt.bak`）。
+`Mods` は新旧どちらの置き場所（`Win64\ue4ss` と `Win64`）も見ます。
 UE4SS の確認や `UE4SS-settings.ini` の書き換えはしないので、UE4SS を先に消していても動きます。
 
 ### ⚠ インストーラは APIキーと言語までは設定しません
@@ -239,6 +239,13 @@ py -3 -m ruff check bridge
 `to_game.txt` を読む、設定の環境変数を消す、`main()` を走らせても状態を残さない、といった
 共通の fixture は `bridge/conftest.py` にあります。
 
+ふだんは省かれるテストが2つあります。`test_install_ps1.py` は `install.ps1` を実際に動かして
+ウィザードと同じ結果になるかを見るもので、Windows でだけ走ります。`test_ue4ss_real_zip.py` は
+本物の UE4SS を GitHub から取ってきて導入と更新を確かめるもので、環境変数
+`UE4SS_TEST_DOWNLOAD=1` を付けたときだけ走ります（CI の Windows では両方とも走ります）。
+UE4SS が使う関数が、対応している中でいちばん古い Visual C++ ランタイムにそろっているかも、
+本物のランタイム（PyPI の `msvc-runtime`）の関数の一覧と突き合わせて確かめます。
+
 **bridge の通し確認**
 
 ```
@@ -255,11 +262,15 @@ py -3 bridge\drg_bridge.py --selftest --fake
 **MOD のロジック**（UE4SS を模したスタブ。Lua 5.4 が必要）
 
 ```bash
+lua5.4 tools/name_test.lua                 # 自分の名前の決め方だけ（bridge 不要）
+lua5.4 tools/duo_test.lua                  # 同じ部屋に使う人が2人いるとき（bridge 不要）
 python3 bridge/drg_bridge.py --fake --defaults --dir /tmp/drgtl &
 lua5.4 tools/mock_test.lua /tmp/drgtl client
 lua5.4 tools/mock_test.lua /tmp/drgtl host
 MOCK_PLAYERS=1 lua5.4 tools/mock_test.lua /tmp/drgtl host   # ソロのホスト
-lua5.4 tools/ipc_test.lua                  # 接続判定だけ（bridge 不要）
+MOCK_UE4SS=v3 lua5.4 tools/mock_test.lua /tmp/drgtl client  # UE4SS v3 で動かす（既定は v4）
+lua5.4 tools/ipc_test.lua                  # 接続判定とファイルの読み書き（bridge 不要）
+lua5.4 tools/util_test.lua                 # UE4SS の版ごとのループの選び方（bridge 不要）
 ```
 
 `--fake` は翻訳APIを呼ばずに目印を付けて返すテスト専用モードです。
@@ -286,19 +297,47 @@ lua5.4 tools/ipc_test.lua                  # 接続判定だけ（bridge 不要�
 - `settings.ini` は `.gitignore` 済みなので、APIキーがリポジトリに入ることはありません。
 - APIキー以外に `DRGT_` が付いているのは、`LOG_LEVEL` や `MAX_WORKERS` のような
   一般的な名前が他のツールの環境変数と衝突するのを避けるためです。
-- Claude はモデルによって使えるパラメータが違う（`effort` と `thinking` を
-  受け付けるのは新しい世代だけ）ため、指定したモデルに合わせて自動で送り分けます。
+- Claude はモデルによって使えるパラメータが違うため、指定したモデルに合わせて自動で
+  送り分けます（`bridge/translate.py` の `ClaudeProvider`）。`DRGT_CLAUDE_EFFORT` と
+  `DRGT_CLAUDE_REFUSAL_FALLBACK` の `auto` はこのためのものです。
   `temperature` はどのモデルにも送りません（0.5.7 でやめた）。
-  `DRGT_CLAUDE_EFFORT` と `DRGT_CLAUDE_REFUSAL_FALLBACK` の `auto` はこのためのものです。
-  モデルが受け付けない値（書き間違い、4.6 世代への `xhigh` など）は起動時に警告して
-  `auto` に戻します。Claude Opus 5 は effort が `xhigh` / `max` のとき `thinking` を
-  disabled にできないので、そのときだけ `thinking` を送りません（`ClaudeProvider` の表）。
+
+  | モデル | `effort` | `thinking` | `fallbacks` |
+  |---|---|---|---|
+  | 旧世代（Haiku 4.5 など。`_LEGACY` の表） | 送らない | 送らない | 送らない |
+  | `claude-opus-5` / `claude-sonnet-5` / `claude-haiku-5-5`（`_THINKING_OFF` の表） | `low` | `disabled` | `default` |
+  | それ以外すべて（知らないモデルも） | `low` | 送らない | `default` |
+
+  - `effort` と `fallbacks` の列は、設定が `auto` のときの値です。
+  - **新しいモデルが出ても、コードを直す必要はありません。** 表に無い名前は新しいモデルと
+    みなします。`thinking` を省いて 400 になるモデルは無く、`disabled` は 400 で断るモデルが
+    多い（Opus / Sonnet 5.5 以降、Fable、Mythos）ので、`disabled` を送るのは、送れると
+    分かっているモデルだけです。名前は完全一致で見ます。
+  - Opus 5 と Haiku 5.5 は、effort が `xhigh` / `max` だと `disabled` も断るので、
+    そのときは `thinking` を送りません。
+  - 思考の分も `max_tokens` に数えられるので、`DRGT_CLAUDE_MAX_TOKENS` を書いていないときの
+    上限は、旧世代と `disabled` を送るときが 1024、それ以外が 4096 です。
+  - モデルが受け付けない effort（書き間違い、4.6 世代への `xhigh` など）は、起動時に
+    警告して `auto` に戻します。
+  - 旧世代以外には、1言語の翻訳も JSON で頼みます（訳のあとに補足の文を付けるモデルがあるため）。
 - Claude のシステムプロンプトにはキャッシュの印（`cache_control`）を付けています。いまのプロンプトは
-  約1,300トークンで、最小の長さに届く Sonnet 5 / Opus 5 などでは続けて翻訳するとその部分が1割の
+  約1,600トークンで、最小の長さに届く Sonnet 5 / Opus 5 などでは続けて翻訳するとその部分が1割の
   料金になり、届かない Haiku 4.5（最小 4,096）では何も起きません。キャッシュは5分使われないと
   消え、次の1回は書き込みとして1.25倍になるので、発言が5分以上あく静かな部屋ではわずかに高くなります。
-- README の料金の目安（Haiku 4.5 で1000回あたり約 $1.5）は、プロンプトの長さから計算しています。
+- README の料金の目安（Haiku 4.5 で1000回あたり約 $1.8）は、プロンプトの長さから計算しています。
   `GAME_CONTEXT` を変えたら、Anthropic の `count_tokens`（課金なし）で数え直して README を直してください。
+  いまの約1,600は、1言語に訳すとき（約1,540）と、既定の送信先の3言語に訳すとき（約1,670）の間を
+  取った値です。どちらも、以前に `count_tokens` で測った値（1,335 と 1,384）から見積もりました。
+- ゲームの用語は3か所にあります。新しいシーズンの用語を足すときは、ここを直してください。
+  - `GAME_CONTEXT`（`bridge/translate.py`）… 文の中に出てくる語の日本語名。どの発言でも送るので、
+    長くするとそのまま料金に響きます。パークとオーバークロックの名前は入れていません
+    （`Hold The Line` や `Second Chance` のような普段の言い回しまで、名前として訳されてしまうため）。
+  - `SEASON_TERMS`（同じファイル）… 日本語のほかの言語の名前。新しい語のうち、英語をそのまま訳すと
+    公式名からずれるものだけを入れます。その言語に訳すときだけ送ります。
+  - `bridge/glossary.json` … その語だけの発言（敵の名前など）の訳。API を呼びません。
+
+  日本語の名前は DRG 日本語 Wiki に合わせています。まだ Wiki に無い新しい語と、ほかの言語の名前は、
+  ゲーム本体のテキスト（pak の `FSD/Content/Localization/Game/<言語>/Game.locres`）で確かめました。
 
 ---
 
@@ -342,7 +381,19 @@ git push origin v0.5.5
 UE4SS のバージョンと zip の SHA-256 も同じテストで照合します。上げるときは
 `bridge/setup_wizard.py` の `UE4SS_VERSION` / `UE4SS_SHA256` と `install.ps1` の `$UE4SSVersion` / `$KnownUE4SSSha256` を
 両方そろえてください（片方だけ上げると、exe で入れた人と `install.ps1` で
-入れた人に別の版の UE4SS が入ります）。
+入れた人に別の版の UE4SS が入ります）。上げた版を出すと、古い UE4SS を入れている人も、次に
+DRGTranslate を起動したときに自動でその版になります。ほかの MOD が動かなくなることもあるので、
+実機で確かめてから出してください。
+
+新しい版は、もっと新しい Visual C++ ランタイムを必要とすることがあります。足りない PC に入れると
+ゲームが起動しなくなるので、`test_ue4ss_real_zip.py` がランタイムの関数が足りないと言って落ちたら、
+`setup_wizard.py` の `RUNTIME_VERSION` と `install.ps1` の `$RuntimeVersion` を上げ、テストの
+`RUNTIME_WHEEL` もその版のものに替えてください。
+
+UE4SS は Dependabot の対象にならないので、代わりに `ue4ss-update-check` ワークフローが週1回調べ、
+新しい正式版が出ていれば「UE4SS を … から … に上げる」という Issue を立てます。同じ版の Issue が
+あるかを題名で見分けるので、題名は変えないでください。リポジトリに60日間活動がないと定期実行は
+止まります。止まったら Actions の画面で有効に戻してください。
 
 公開前に中身を確認したいときは、Actions から `release` を手動実行すると
 リリースを作らずに zip だけが成果物として残ります。

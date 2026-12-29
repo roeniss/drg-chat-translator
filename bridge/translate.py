@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 
 from i18n import t
 
@@ -400,17 +402,23 @@ Enemies: grunt=グラント, guard=ガード, slasher=スラッシャー,
   mactera=マクテラ, grabber=グラバー, goo bomber=グーボンバー,
   tri-jaw=トライジョー, brundle=ブランドル, breeder=ブリーダー,
   patrol bot=パトロールボット, nemesis=ネメシス, korlok=コーロック,
-  leech / cave leech=リーチ, stingtail=スティングテイル
+  leech / cave leech=リーチ, stingtail=スティングテイル,
+  kadoc inker / inker=カドックインカー
 Classes: driller=ドリラー, gunner=ガンナー, scout=スカウト, engineer=エンジニア
 Gear: zipline=ジップライン, platform=プラットフォーム, flare=フレア,
   resupply=補給, drop pod=ドロップポッド, molly / mule=モリー,
-  doretta / dotty / drilldozer=ドレッタ, bosco=ボスコ, BET-C=BET-C
+  doretta / dotty / drilldozer=ドレッタ, bosco=ボスコ, BET-C=BET-C,
+  power boots=パワーブーツ
 Missions: mining expedition=採掘遠征, egg hunt=卵狩り, elimination=殲滅,
   point extraction=地点採掘, salvage=回収作戦, on-site refining=現地精錬,
   escort=護衛任務, industrial sabotage=妨害工作, deep dive=ディープダイブ
 Other: haz / hazard=ハザード, overclock=オーバークロック, perk=パーク,
   promotion=昇進, swarm=スウォーム, machine event=マシンイベント,
   Hoxxes=ホクシス, Karl=カール, mod / mods=MOD
+Season 07: contingency protocol=緊急時対応手順, memory core=メモリーコア,
+  mainframe module=メインフレームモジュール, high gravity=高重力,
+  unidentified warning=正体不明の警告, gravity recovery=グラビティリカバリー,
+  nitra debt=ナイトラのツケ
 
 When translating into Chinese, write Simplified Chinese as used in mainland China —
 never Traditional characters — unless the target language explicitly says Traditional.
@@ -443,6 +451,19 @@ Rules:
 - Do not include internal or system XML tags in your response.\
 """
 
+# Season 07（2026-12）で増えた用語の、ゲーム内での名前。日本語は上の GAME_CONTEXT にある。
+# どの発言でも料金がかかるので、ミッション中に出る語のうち、英語をそのまま訳すと公式名から
+# ずれるものだけを入れ、その言語に訳すときだけプロンプトに足す。韓国語は、音を写すか
+# そのまま訳せば公式名になるので要らない（카독 잉커、메모리 코어、고중력 など）。
+# Kadoc Inker は簡体字版に訳が無く、ゲームでも英語のまま出る（2026-12-18 のビルドで確認）。
+SEASON_TERMS = {
+    "zh": "kadoc inker / inker=Kadoc Inker, memory core=存储核心, mainframe module=主机模块, "
+          "power boots=弹跳助力靴, high gravity=高倍重力",
+    "zh-tw": "kadoc inker / inker=吐墨蛸形蛛, mainframe module=主機組件, power boots=重力靴, "
+             "high gravity=超重力",
+    "ru": "kadoc inker / inker=кадок-чернильник",
+}
+
 
 def _missing_sdk_message(package: str) -> str:
     """SDK 未導入の案内。"""
@@ -470,8 +491,8 @@ class LLMProvider(Provider):
         return f"{self.name}:{self.model}:{self.prompt_fingerprint()}"
 
     def prompt_fingerprint(self) -> str:
-        """プロンプトの指紋。GAME_CONTEXT も指示の文面も、変われば値が変わる。"""
-        sample = (self.system_prompt("src", ["dst1", "dst2"], True)
+        """プロンプトの指紋。用語の表も指示の文面も、変われば値が変わる。"""
+        sample = (self.system_prompt("src", ["dst1", *SEASON_TERMS], True)
                   + self.system_prompt("src", ["dst1"], False))
         return hashlib.sha256(sample.encode("utf-8")).hexdigest()[:8]
 
@@ -506,6 +527,8 @@ class LLMProvider(Provider):
 
         src = source_lang_name(source) if source else "whatever language it is written in"
         parts = [GAME_CONTEXT, ""]
+        parts += [f"Season 07 terms in {lang_name(code)}, as the game has them: {SEASON_TERMS[code]}"
+                  for code in targets if code in SEASON_TERMS]
         if as_json:
             fields = ", ".join(f'"{t}" = {lang_name(t)}' for t in targets)
             parts.append(
@@ -579,10 +602,13 @@ class ClaudeProvider(LLMProvider):
 
     def __init__(self, opts: dict, timeout: float = 6.0):
         super().__init__(opts, timeout)
-        self._warned_model = False
         # 設定の書き間違いは、翻訳のたびに 400 になる前に起動時に知らせて auto に戻す
         self.effort = self._checked_effort(self.opts.get("effort"))
         self.refusal_fallback = self._checked_fallback(self.opts.get("refusal_fallback"))
+        # 思考の分も上限に数えられるので、思考を止めて送るモデルのほかは既定値を多めにする
+        # （上限なので、上げても料金は変わらない）
+        if not self.opts.get("max_tokens") and not (self._is_legacy() or self._disables_thinking()):
+            self.max_tokens = 4096
 
     def _get_client(self):
         if self._client is not None:
@@ -605,44 +631,43 @@ class ClaudeProvider(LLMProvider):
             ) from exc
         return self._client
 
-    # モデルの世代ごとに、送れる引数が違う。新しいモデルが出たら、ここに足す。
-    # どの表にも当てはまらないモデルは旧世代として扱い、最初の1回だけ警告する。
+    # モデルの世代ごとに、送れる引数が違う。表に書くのは特別に扱う昔のモデルだけで、
+    # 表に無いモデルは新しいモデルとみなす。新しいモデルが出ても、ここを直さなくてよい。
     #
-    # 思考が常に有効で、thinking を送ると（disabled でも）400 になる。省いて送る
-    _THINKING_ALWAYS_ON = ("claude-fable-5", "claude-mythos-5")
-    # effort を受け付ける（上の2つ以外は thinking を disabled にできる）
-    _EFFORT_CAPABLE = (
-        "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-        "claude-sonnet-5", "claude-sonnet-4-6", "claude-haiku-5-5",
-    ) + _THINKING_ALWAYS_ON
-    # effort も thinking も送らない旧世代（知っているもの）
+    # effort も thinking も fallbacks も送らない旧世代（前方一致）
     _LEGACY = (
         "claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-5", "claude-opus-4-1",
         "claude-opus-4-0", "claude-sonnet-4-0", "claude-3",
     )
-    _FALLBACK_CAPABLE = ("claude-opus-5", "claude-fable-5", "claude-mythos-5")
-
-    # effort に書ける値。xhigh は Opus 4.7 からなので、4.6 の世代は受け付けない
+    # effort に書ける値。xhigh は Opus 4.7 からなので、4.6 の世代は受け付けない（前方一致）
     _EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
     _NO_XHIGH = ("claude-opus-4-6", "claude-sonnet-4-6")
-    # thinking を disabled にできるのは effort が high 以下のときだけ（xhigh / max だと 400）
-    _DISABLE_THINKING_UP_TO_HIGH = ("claude-opus-5",)
+    # 速く返すために思考を止める（thinking: disabled を送る）モデルと、そのとき使える effort。
+    # disabled は 400 で断るモデルが多い（Opus / Sonnet 5.5 以降、Fable、Mythos）が、
+    # thinking を省いて 400 になるモデルは無いので、ここに無いモデルには thinking を送らない。
+    # 完全一致で見ること（前方一致だと claude-opus-5 が claude-opus-5-6 にも当てはまる）
+    _THINKING_OFF = {
+        "claude-opus-5": ("low", "medium", "high"),
+        "claude-haiku-5-5": ("low", "medium", "high"),
+        "claude-sonnet-5": _EFFORT_LEVELS,
+    }
 
     _TRUE = ("1", "true", "yes", "on")
     _FALSE = ("0", "false", "no", "off")
 
-    def _is_modern(self) -> bool:
-        return self.model.startswith(self._EFFORT_CAPABLE)
+    def _is_legacy(self) -> bool:
+        return self.model.startswith(self._LEGACY)
 
-    def _warn_if_unknown(self) -> None:
-        if self._warned_model or self.model.startswith(self._EFFORT_CAPABLE + self._LEGACY):
-            return
-        self._warned_model = True
-        log.warning(t("p.unknown_model"), self.model)
+    def _sent_effort(self) -> str:
+        return "low" if self.effort == "auto" else self.effort
+
+    def _disables_thinking(self) -> bool:
+        """thinking: disabled を送るか。送らないモデルは、そのモデルの既定で動く。"""
+        return self._sent_effort() in self._THINKING_OFF.get(self.model, ())
 
     def effort_levels(self) -> tuple[str, ...]:
         """このモデルの effort に書ける値（auto を除く）。effort を送らないモデルなら空。"""
-        if not self._is_modern():
+        if self._is_legacy():
             return ()
         if self.model.startswith(self._NO_XHIGH):
             return tuple(v for v in self._EFFORT_LEVELS if v != "xhigh")
@@ -680,28 +705,17 @@ class ClaudeProvider(LLMProvider):
         return None
 
     def _use_fallback(self) -> bool:
+        # 代わりのモデルが無いモデルに送っても、400 にはならずそのモデルだけで動く
         if self.refusal_fallback is None:
-            return self.model.startswith(self._FALLBACK_CAPABLE)
+            return not self._is_legacy()
         return self.refusal_fallback
-
-    def _can_disable_thinking(self, effort: str) -> bool:
-        """thinking: disabled を送ってよいか。送れないときは省く（そのモデルの既定で動く）。"""
-        if self.model.startswith(self._THINKING_ALWAYS_ON):
-            return False
-        if self.model.startswith(self._DISABLE_THINKING_UP_TO_HIGH):
-            return effort in ("low", "medium", "high")
-        return True
 
     def _build_params(self, system: str, user: str,
                       json_targets: list[str] | None) -> dict:
         """messages.create に渡す引数を組み立てる。"""
-        self._warn_if_unknown()
-        modern = self._is_modern()
-        effort = "low" if self.effort == "auto" else self.effort
-
         output_config: dict = {}
-        if modern:
-            output_config["effort"] = effort
+        if not self._is_legacy():
+            output_config["effort"] = self._sent_effort()
 
         if json_targets:
             output_config["format"] = {
@@ -717,17 +731,17 @@ class ClaudeProvider(LLMProvider):
         params: dict = {
             "model": self.model,
             "max_tokens": self.max_tokens,
-            # システムプロンプト（約1,300トークン）は発言が変わっても同じなので、キャッシュの印を
-            # 付ける。最小の長さに届くモデル（Sonnet 5 / Opus 5 など）では、5分以内に続く翻訳の
+            # システムプロンプトは発言が変わっても同じなので、キャッシュの印を付ける。
+            # 最小の長さに届くモデル（Sonnet 5 / Opus 5 など）では、5分以内に続く翻訳の
             # この部分が1割の料金になる。届かないモデル（Haiku 4.5 は 4,096）では何も起きない
             "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-            # Marked as a quoted line, or the model may answer it instead of translating it
+            # 訳す対象だと分かるように囲む。そのまま渡すと、発言に返事をしてしまうことがある
             "messages": [{"role": "user", "content": f"<chat_line>{user}</chat_line>"}],
         }
         if output_config:
             params["output_config"] = output_config
 
-        if modern and self._can_disable_thinking(effort):
+        if self._disables_thinking():
             params["thinking"] = {"type": "disabled"}
 
         if self._use_fallback():
@@ -736,8 +750,8 @@ class ClaudeProvider(LLMProvider):
         return params
 
     def translate(self, text: str, source: str | None, target: str) -> tuple[str, str]:
-        """Haiku 5.5 sometimes adds remarks to a plain reply, so ask it for JSON instead."""
-        if not self.model.startswith("claude-haiku-5-5"):
+        """訳のあとに補足の文を付けるモデルがあるので、旧世代以外は1言語でも JSON で受け取る。"""
+        if self._is_legacy():
             return super().translate(text, source, target)
         raw = self._complete(self.system_prompt(source, [target], True), text, [target])
         out = self._parse_json(raw, [target]).get(target)
@@ -757,12 +771,18 @@ class ClaudeProvider(LLMProvider):
         except Exception as exc:  # noqa: BLE001
             raise TranslationError(t("p.api_failed", name="Claude", err=exc)) from exc
 
-        if getattr(resp, "stop_reason", None) == "refusal":
+        # 途中で止まった応答は、訳として使わない（切れた訳が画面に出て、キャッシュにも残るため）
+        reason = getattr(resp, "stop_reason", None)
+        if reason == "refusal":
             detail = ""
             details = getattr(resp, "stop_details", None)
             if details is not None:
                 detail = f" ({getattr(details, 'category', '') or ''})"
             raise TranslationError(t("p.refused", detail=detail))
+        if reason == "max_tokens":
+            raise TranslationError(t("p.cut_off", limit=params["max_tokens"]))
+        if reason == "schema_enforcement_failed":
+            raise TranslationError(t("p.schema_failed"))
 
         return "".join(
             block.text for block in resp.content if getattr(block, "type", "") == "text"
@@ -782,8 +802,11 @@ def check_claude_params() -> list[str]:
         "beta.messages.create": client.beta.messages.create,
     }
     problems: list[str] = []
-    for model in ("claude-haiku-4-5", "claude-sonnet-5", "claude-opus-5", "claude-fable-5-1"):
-        params = ClaudeProvider({"model": model})._build_params("system", "user", ["ja"])
+    # モデルは送り方の3通りから1つずつ。フォールバックの有無で呼ぶメソッドが変わるので、両方見る
+    for model, fallback in itertools.product(
+            ("claude-haiku-4-5", "claude-sonnet-5", "claude-opus-5-6"), (True, False)):
+        params = ClaudeProvider({"model": model, "refusal_fallback": fallback})._build_params(
+            "system", "user", ["ja"])
         name = "beta.messages.create" if "betas" in params else "messages.create"
         accepted = inspect.signature(methods[name]).parameters
         for key in params:
@@ -892,6 +915,15 @@ def build_provider(name: str, opts: dict, timeout: float) -> Provider:
     return cls(opts, timeout)
 
 
+class _Flight:
+    """いま翻訳 API に頼んでいる文。続けて届いた同じ文は、これが終わるのを待って結果を使う。"""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result = None
+        self.error: Exception | None = None
+
+
 class Translator:
     def __init__(self, provider: Provider, cache: Cache, glossary: Glossary,
                  min_interval: float = 0.0):
@@ -906,6 +938,36 @@ class Translator:
         self._last_call = 0.0
         self._fail_streak = 0
         self._cooldown_until = 0.0
+        self._flights: dict[tuple, _Flight] = {}
+        self._flights_lock = threading.Lock()
+
+    def _share(self, key: tuple, work: Callable):
+        """同じ頼みごと（key）が進んでいれば、終わるのを待ってその結果を使う。無ければ work を行う。
+
+        訳がキャッシュに載るのは返事が来たあとなので、続けて届いた同じ文をそのまま処理すると、
+        どれもキャッシュに当たらず API を重ねて呼ぶ。失敗や、一部の言語が欠けた訳もそのまま使う
+        （1件ずつ頼み直すと、連投の数だけ待つことになる）。
+        """
+        with self._flights_lock:
+            flight = self._flights.get(key)
+            leading = flight is None
+            if leading:
+                flight = self._flights[key] = _Flight()
+        if not leading:
+            flight.done.wait()
+            if flight.error is not None:
+                raise TranslationError(str(flight.error)) from flight.error
+            return flight.result
+        try:
+            flight.result = work()
+            return flight.result
+        except Exception as exc:
+            flight.error = exc
+            raise
+        finally:
+            with self._flights_lock:
+                del self._flights[key]
+            flight.done.set()
 
     def _throttle(self) -> None:
         if self.min_interval <= 0:
@@ -934,6 +996,10 @@ class Translator:
             self._fail_streak = 0
 
     def translate(self, text: str, source: str | None, target: str) -> tuple[str, str]:
+        return self._share(("one", text, source, target),
+                           lambda: self._translate(text, source, target))
+
+    def _translate(self, text: str, source: str | None, target: str) -> tuple[str, str]:
         src_key = source or "auto"
         cached = self.cache.get(self.scope, text, src_key, target)
         if cached is not None:
@@ -954,6 +1020,11 @@ class Translator:
     def translate_multi(self, text: str, source: str | None,
                         targets: list[str]) -> dict[str, str]:
         """複数言語へまとめて翻訳する。キャッシュ済みの言語は問い合わせない。"""
+        return self._share(("multi", text, source, *targets),
+                           lambda: self._translate_multi(text, source, targets))
+
+    def _translate_multi(self, text: str, source: str | None,
+                         targets: list[str]) -> dict[str, str]:
         src_key = source or "auto"
         out: dict[str, str] = {}
         pending: list[str] = []

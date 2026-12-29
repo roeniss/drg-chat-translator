@@ -3,6 +3,7 @@
 --   1. bridge を別プロセスで起動しておく（--fake 付き。APIキー不要）
 --        python3 bridge/drg_bridge.py --fake --dir <IPCフォルダ>
 --   2. lua5.4 tools/mock_test.lua <IPCフォルダ> [client|host]
+--      （人数は MOCK_PLAYERS、真似る UE4SS の世代は MOCK_UE4SS=v3|v4 で変えられる）
 --
 -- ゲーム内のフックが呼ばれたときの挙動、翻訳の往復、
 -- 表示先の切り替え（クライアント/ホスト）を確認する。
@@ -18,7 +19,8 @@ package.path = table.concat({
 }, ";")
 
 local mock = require("mock_ue4ss")
-mock.install()
+local ue4ss = os.getenv("MOCK_UE4SS") or "v4"
+mock.install(ue4ss)
 local players = tonumber(os.getenv("MOCK_PLAYERS") or "") or 4
 mock.make_world({ player_name = "Kiyo", is_host = (role == "host"), players = players })
 
@@ -42,6 +44,9 @@ local function logged_line(needle)
     end
     return nil
 end
+
+-- MOD が送る訳の行の末尾に付く印（画面には出ない）
+local MARK = "\u{200E}\u{200E}"
 
 local failures = 0
 local function check(cond, label, detail)
@@ -81,13 +86,15 @@ local function last_display()
     return d and d.text or nil
 end
 
-print(("== mock test (%s) =="):format(role))
+print(("== mock test (%s, UE4SS %s) =="):format(role, ue4ss))
 
 dofile(here .. "/../mod/DRGTranslate/Scripts/main.lua")
 
 check(mock.hooks["/Script/FSD.FSDGameState:ClientNewMessage"] ~= nil, "受信フックが登録される")
 check(mock.hooks["/Script/FSD.FSDPlayerController:Server_NewMessage"] ~= nil, "送信フックが登録される")
-check(#mock.loops > 0, "ポーリングループが登録される")
+check(#mock.loops == 1, "ポーリングループが1つだけ登録される", #mock.loops)
+check(mock.loops[1] and mock.loops[1].api == (ue4ss == "v4" and "LoopInGameThreadWithDelay" or "LoopAsync"),
+      "v4 ではゲームスレッドのループ、v3 では LoopAsync を使う", mock.loops[1] and mock.loops[1].api)
 check(mock.keybinds["F9"] ~= nil, "F9 のキーバインドが登録される")
 
 local connected = false
@@ -108,12 +115,11 @@ check(logged_line("bridge version = ") ~= nil,
 if role == "client" then
     print("-- 名前が分からないうちの取り違え --")
 
-    -- 自分（Kiyo）が打つと送信フックだけ先に発火し、戻りはサーバを一周してから届く。
+    -- 自分（Kiyo）が打つと送信の合図だけ先に届き、戻りはサーバを一周してから届く。
     -- その間に他の隊員（Karl）の発言が先に届いても、Karl を自分と取り違えないこと
     local sent_before, disp_before = #mock.sent, #mock.displayed
-    local h = mock.hooks["/Script/FSD.FSDPlayerController:Server_NewMessage"]
-    h.pre(mock.Param(mock.pc), mock.Param(mock.FString("Kiyo")),
-          mock.Param(mock.FString("了解です")), mock.Param(0))
+    local h = mock.hooks["/Script/FSD.FSDPlayerState:GetChatSenderType"]
+    h.pre(mock.Param(mock.make_player_state(mock.pc, nil)))
     mock.receive("Karl", "watch out, left side")
     mock.receive("Kiyo", "了解です")
     wait_until(function() return #mock.displayed > disp_before end)
@@ -225,6 +231,13 @@ settle()
 check(#mock.displayed == before and #mock.sent == relay_before,
       "中継された行は翻訳も再中継もしない")
 
+-- 形では見分けられない行（訳が1言語だけ・行頭に名前が無い）も、印があれば訳の行だと分かる
+mock.receive("Hosty", "Karl: 気をつけろ" .. MARK)
+mock.receive("Molly", "Found nitra" .. MARK)
+settle()
+check(#mock.displayed == before and #mock.sent == relay_before,
+      "ほかの人の DRGTranslate が送った訳の行は、翻訳も中継もしない", last_display())
+
 relay_before = #mock.sent
 before = #mock.displayed
 mock.receive("Karl", "warning: swarm incoming")
@@ -298,7 +311,7 @@ mock.send("Kiyo", "弾がない")
 wait_until(function() return #mock.sent > sent_before end)
 check(#mock.sent > sent_before, "用語集の定型句も2通目として送られる")
 if #mock.sent > sent_before then
-    check(mock.sent[#mock.sent].text == "I'm out of ammo / 탄약이 없어요 / 我没弹药了",
+    check(mock.sent[#mock.sent].text == "I'm out of ammo / 탄약이 없어요 / 我没弹药了" .. MARK,
           "送信側の用語集がヒットする", mock.sent[#mock.sent].text)
 end
 
@@ -320,7 +333,7 @@ check(#mock.sent == sent_before, "同じ名前の隊員の発言を、自分の�
 sent_before = #mock.sent
 mock.send("Kiyo", "弾がない")
 wait_until(function() return #mock.sent > sent_before end)
-local own_text = mock.sent[#mock.sent].text
+local own_text = mock.sent[#mock.sent].text:sub(1, -1 - #MARK)
 local disp_mid, sent_mid = #mock.displayed, #mock.sent
 mock.receive("Karl", own_text)
 if role == "client" or players == 1 then
@@ -349,10 +362,36 @@ check(#mock.sent == sent_before + 1, "自分の2通目の戻りを、もう一�
       #mock.sent - sent_before)
 check(#mock.displayed == before, "自分の2通目の戻りを表示しない", last_display())
 
+print("-- チャット欄から打った発言 --")
+
+-- 実機のチャット欄は、送信の直前に GetChatSenderType を自分の PC で呼ぶ。そのあとの
+-- Server_NewMessage は、クライアントではホストの PC でしか実行されない（フックは発火しない）
+local function type_in_chat_box(text)
+    local before_send = mock.hooks["/Script/FSD.FSDPlayerState:GetChatSenderType"]
+    if before_send then before_send.pre(mock.Param(mock.pc.PlayerState)) end
+    if role == "host" then
+        mock.hooks["/Script/FSD.FSDPlayerController:Server_NewMessage"].pre(mock.Param(mock.pc))
+    end
+    mock.receive("Kiyo", text)
+end
+for _, text in ipairs({ "ちょっと待ってて", "弾を取ってくる" }) do
+    sent_before = #mock.sent
+    type_in_chat_box(text)
+    settle()
+    check(#mock.sent == sent_before + 1, "チャット欄から打った発言を1回だけ訳して送る",
+          #mock.sent - sent_before)
+end
+sent_before = #mock.sent
+mock.receive("Kiyo", "同じ名前の別の人です")
+settle()
+check(#mock.sent == sent_before, "合図は余らない（同じ名前の人の発言を自分のものとしない）",
+      #mock.sent - sent_before)
+
 print("-- F9 切り替え --")
 
 check(mock.keybinds["F9"] ~= nil, "F9 が登録されている")
 mock.keybinds["F9"]()
+pump(1)  -- 切り替えのお知らせが表示されるのを待つ（v4 では次の tick で出る）
 before, sent_before = #mock.displayed, #mock.sent
 mock.receive("Karl", "anyone got nitra")
 settle()
@@ -365,6 +404,7 @@ settle()
 check(#mock.sent == sent_before, "OFF のあとは自分の発言も翻訳しない")
 
 mock.keybinds["F9"]()
+pump(1)
 before, sent_before = #mock.displayed, #mock.sent
 mock.receive("Karl", "nitra right here")
 if role == "client" or players == 1 then
@@ -376,6 +416,37 @@ if role == "client" or players == 1 then
     check(#mock.displayed > before, "ON に戻すと翻訳が再開する", last_display())
 else
     check(#mock.sent > sent_before, "ON に戻すと中継が再開する", #mock.sent - sent_before)
+end
+
+print("-- ポーリングと hook の同時実行 --")
+
+-- v3 の実機ではポーリング（LoopAsync）と hook が別のスレッドで動く。自分が打った合図の一覧を
+-- ポーリング側から直接書き換えないこと（穴が空くと、自分の発言が訳されなくなる）
+do
+    local in_loop, queued, touched = false, {}, 0
+    local real_remove, real_execute = table.remove, ExecuteInGameThread
+    ExecuteInGameThread = function(fn)
+        if in_loop then queued[#queued + 1] = fn else fn() end
+    end
+    table.remove = function(t, i)
+        if in_loop and type(t[1]) == "number" then touched = touched + 1 end
+        return real_remove(t, i)
+    end
+    -- 戻りの来ない合図を1つ立て、期限（5秒）が切れるまで回す
+    mock.hooks["/Script/FSD.FSDPlayerState:GetChatSenderType"].pre(mock.Param(mock.pc.PlayerState))
+    if role == "host" then
+        mock.hooks["/Script/FSD.FSDPlayerController:Server_NewMessage"].pre(mock.Param(mock.pc))
+    end
+    for _ = 1, 70 do
+        in_loop = true
+        for _, l in ipairs(mock.loops) do l.fn() end
+        in_loop = false
+        local due = queued
+        queued = {}
+        for _, fn in ipairs(due) do fn() end
+    end
+    table.remove, ExecuteInGameThread = real_remove, real_execute
+    check(touched == 0, "合図の一覧の片付けはゲームスレッドで行う", touched)
 end
 
 print("-- 返事の来ない要求 --")

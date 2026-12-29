@@ -15,6 +15,7 @@ M.displayed = {}
 M.displayed_widget_attempts = 0
 M.log = {}
 M.echo_queue = {}
+M.tick_queue = {}
 
 local function FString(v)
     return setmetatable({ __v = v }, {
@@ -41,13 +42,23 @@ local function make_obj(fields)
     return o
 end
 
+--- owner は、持ち主の PlayerController。name が nil なら、名前を読めないゲームを模す
+function M.make_player_state(owner, name)
+    local state = make_obj({ __name = "FSDPlayerState_0", Owner = owner,
+                             PlayerNamePrivate = name and FString(name) or nil })
+    -- UE4SS v3.0.1 では、関数が返した文字列を読むとゲームごと落ちる（pcall では止まらない）
+    function state:GetPlayerName()
+        print("  FAIL 実機なら落ちる: GetPlayerName() を呼んだ")
+        os.exit(1)
+    end
+    return state
+end
+
 function M.make_world(opts)
     opts = opts or {}
 
-    local player_state = make_obj({ __name = "FSDPlayerState_0" })
-    function player_state:GetPlayerName() return FString(opts.player_name or "Kiyo") end
-
-    local pc = make_obj({ __name = "FSDPlayerController_0", PlayerState = player_state })
+    local pc = make_obj({ __name = "FSDPlayerController_0" })
+    pc.PlayerState = M.make_player_state(pc, opts.player_name or "Kiyo")
     function pc:IsLocalController() return true end
     -- 実機と同じく、Lua から呼んでも Server_NewMessage のフックは発火し、
     -- 送った発言はサーバを経由して自分にも ClientNewMessage で戻ってくる。
@@ -64,6 +75,11 @@ function M.make_world(opts)
 
     local players = {}
     for i = 1, (opts.players or 1) do players[i] = make_obj({ __name = "PlayerState_" .. i }) end
+    -- names を渡すと、部屋にいる隊員の名前まで読める。渡さなければ、名前を読めないゲームを模す
+    if opts.names then
+        players = {}
+        for i, name in ipairs(opts.names) do players[i] = M.make_player_state(nil, name) end
+    end
 
     local gs = make_obj({ __name = "FSDGameState_0", PlayerArray = players })
     function gs:HasAuthority() return opts.is_host == true end
@@ -84,17 +100,28 @@ function M.make_world(opts)
     return { pc = pc, gs = gs, hud = hud }
 end
 
-function M.install()
+--- version は真似る UE4SS の世代（"v3" か "v4"）
+function M.install(version)
     _G.RegisterHook = function(path, pre, post)
         M.hooks[path] = { pre = pre, post = post }
         return 1, 2
     end
 
+    -- v4 でも非推奨のまま残っている
     _G.LoopAsync = function(interval, fn)
-        M.loops[#M.loops + 1] = { interval = interval, fn = fn }
+        M.loops[#M.loops + 1] = { api = "LoopAsync", interval = interval, fn = fn }
     end
 
-    _G.ExecuteInGameThread = function(fn) fn() end
+    if version == "v4" then
+        _G.LoopInGameThreadWithDelay = function(interval, fn)
+            M.loops[#M.loops + 1] = { api = "LoopInGameThreadWithDelay", interval = interval, fn = fn }
+            return #M.loops
+        end
+        -- v4 では、次のエンジンの tick まで実行されない
+        _G.ExecuteInGameThread = function(fn) M.tick_queue[#M.tick_queue + 1] = fn end
+    else
+        _G.ExecuteInGameThread = function(fn) fn() end
+    end
 
     _G.FindFirstOf = function(name)
         if name == "FSDGameState" then return M.gs end
@@ -117,6 +144,9 @@ function M.tick()
     local echoes = M.echo_queue
     M.echo_queue = {}
     for _, e in ipairs(echoes) do M.receive(e.sender, e.text, 0) end
+    local due = M.tick_queue
+    M.tick_queue = {}
+    for _, fn in ipairs(due) do fn() end
     for _, l in ipairs(M.loops) do l.fn() end
 end
 
@@ -138,8 +168,9 @@ function M.receive(sender, text, msg_type)
     h.pre(Param(M.gs), Param(msg))
 end
 
---- 自分がチャットを送信する（戻り値: 実際に送信された本文）
+--- 自分がチャット欄から送信する（戻り値: 実際に送信された本文）
 function M.send(sender, text, sender_type)
+    M.hooks["/Script/FSD.FSDPlayerState:GetChatSenderType"].pre(Param(M.pc.PlayerState))
     local h = M.hooks["/Script/FSD.FSDPlayerController:Server_NewMessage"]
     assert(h and h.pre, "Server_NewMessage の hook が登録されていない")
     local p_sender = Param(FString(sender))

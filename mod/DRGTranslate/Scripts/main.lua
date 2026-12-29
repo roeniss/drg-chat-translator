@@ -16,11 +16,18 @@ local Cfg = require("config")
 local U   = require("util")
 local IPC = require("ipc")
 
-local MOD_VERSION = "0.8.3-fork.2"
+local MOD_VERSION = "0.8.7-fork.1"
 local LOCAL_SEND_WINDOW_MS = 5000
 local OWN_ECHO_TTL_MS = 30000
+-- ホストのとき、チャット欄の合図（GetChatSenderType）から送信（Server_NewMessage）までの間。
+-- チャット欄は続けて呼ぶので、ふつうは 0。あいだにポーリングが1回入っても取りこぼさないだけにする
+local CHAT_BOX_SEND_MS = 100
 -- 中継行で訳と訳の間に入る区切り。bridge の DRGT_RELAY_SEPARATOR の既定値と同じ
 local RELAY_SEPARATOR = " / "
+-- MOD が送る訳の行（自分の発言の訳と中継行）の末尾に付ける印。画面には出ない文字
+-- （LEFT-TO-RIGHT MARK）を2つ。同じ部屋で DRGTranslate を使うほかの人の MOD は、これで訳の行だと
+-- 分かり、もう一度訳さずに済む。違う版どうしでも見分けるので、変えないこと
+local TRANSLATION_MARK = "\u{200E}\u{200E}"
 local SEEN_SENDER_TTL_MS = 120000
 -- 名前がまだ分からないとき、自分が打った直後に届いた発言を「自分の発言か」決めるまで待つ時間。
 -- 自分の発言の戻りより先に他の隊員の発言が届くことがあるので、この間に届いた発言の
@@ -42,7 +49,12 @@ local State = {
     seen_senders   = {},
     last_alive_at  = 0,
     local_sends    = {},
-    chat_box_cue   = false,
+    -- GetChatSenderType のフックを登録できたか。できていれば、送信の合図はそちらだけで取る
+    chat_box_hooked = false,
+    -- ホストのとき、自分の GetChatSenderType が最後に呼ばれた時刻（送信のフックが続けば合図にする）
+    chat_box_at    = nil,
+    -- 診断用の SIMSAY で発言させた名前。部屋にいなくても隊員として扱う
+    sim_names      = {},
     display_ok     = nil,
     display_reason = "",
     relay_queue    = {},
@@ -157,6 +169,44 @@ local function player_count()
     return -1
 end
 
+--- 部屋にいる隊員の名前の一覧。1人でも読めない人がいれば nil を返す。
+--- gs は、フックの Context で渡された（今まさに関数を呼ばれている）GameState を使う。
+--- ⚠ 名前は GetPlayerName() では読まない。UE4SS v3.0.1 では、関数が返した文字列を読むと落ちる
+local function dwarf_names(gs)
+    local ok, names = pcall(function()
+        local players = gs.PlayerArray
+        local count = #players
+        if count < 1 then return nil end
+        local found = {}
+        for i = 1, count do
+            local state = players[i]
+            if not is_valid(state) then return nil end
+            local name = U.trim(state.PlayerNamePrivate:ToString())
+            if name == "" then return nil end
+            found[name] = true
+        end
+        return found
+    end)
+    return ok and names or nil
+end
+
+--- 人の発言か。チャット欄から打つと、送信者名はその隊員の名前になる。ほかの MOD は
+--- Server_NewMessage に好きな送信者名を渡せるので、部屋にいない名前なら MOD の発言とみなす。
+--- 名前を飾る MOD（"[Lv100] Karl" など）を使う人の発言を捨てないように、隊員の名前を含んでいれば
+--- よい。短い名前はほかの言葉に紛れるので、完全に同じときだけ
+--- 一覧を読めないときは、人の発言を捨てないように true を返す。
+--- MOD が隊員の名前で送った行は、受け取る側では見分けられない
+local function is_dwarf(gs, sender)
+    local names = dwarf_names(gs)
+    if names == nil then return true end
+    sender = U.trim(sender)
+    if names[sender] or State.sim_names[sender] then return true end
+    for name in pairs(names) do
+        if U.utf8_len(name) >= 3 and sender:find(name, 1, true) then return true end
+    end
+    return false
+end
+
 --- 自分の名前。キャッシュを読むだけで UObject には触らない。
 local function get_player_name()
     return State.player_name or ""
@@ -262,10 +312,17 @@ local function display_line(text)
     return false
 end
 
+--- 送った発言と戻りは、印を除いた文面で比べる。印がゲームの途中で消されていたら、自分が流した
+--- 中継行だと分からず、また訳して中継し、止まらなくなるため
+local function own_key(text)
+    return (text:gsub(TRANSLATION_MARK, ""))
+end
+
 --- MOD が送った発言を覚えておく。サーバを経由して自分にも戻ってくるので、それを弾くため。
 --- 同じ文面を何度送っても区別できるよう、1回の送信ごとに1件ずつ持つ。
 local function remember_own(text, sender)
     if text == nil or text == "" then return end
+    text = own_key(text)
     local list = State.own_sent[text] or {}
     list[#list + 1] = { sender = sender or "", expires_at = State.now + OWN_ECHO_TTL_MS }
     State.own_sent[text] = list
@@ -273,6 +330,7 @@ end
 
 --- 送信に失敗したので、直前に覚えた1件を取り消す。
 local function forget_own(text)
+    text = own_key(text)
     local list = State.own_sent[text]
     if not list then return end
     table.remove(list)
@@ -282,6 +340,7 @@ end
 --- MOD が送った発言の戻りか。当たったら1件を消費する（1回の送信で戻りは1回だけ）。
 --- 文面が同じでも、送信者が別の隊員なら戻りではない（その人の発言として扱う）。
 local function take_own_echo(sender, text)
+    text = own_key(text)
     local list = State.own_sent[text]
     if not list then return false end
     local me = get_player_name()
@@ -296,13 +355,24 @@ local function take_own_echo(sender, text)
     return false
 end
 
---- 自分が打った合図（on_outgoing）が残っていれば、古いものから1つ消費して true を返す。
+--- 自分が打った合図（on_chat_box_send）が残っていれば、古いものから1つ消費して true を返す。
 local function take_local_send()
     while #State.local_sends > 0 do
         local at = table.remove(State.local_sends, 1)
         if at and (State.now - at) <= LOCAL_SEND_WINDOW_MS then return true end
     end
     return false
+end
+
+--- 訳の行に印を付ける。空なら空のまま返す。
+--- ⚠ 自分や他の隊員が打った原文には付けないこと（付けると、相手の MOD で訳されなくなる）
+local function mark_translation(text)
+    if text == nil or text == "" then return "" end
+    return text .. TRANSLATION_MARK
+end
+
+local function is_marked_translation(text)
+    return text:sub(-#TRANSLATION_MARK) == TRANSLATION_MARK
 end
 
 local function send_chat(sender, text, sender_type)
@@ -361,7 +431,7 @@ local function broadcast_relay(text)
     if text == nil or text == "" then return false end
 
     if Cfg.host_relay.method == "gamemsg" then
-        text = with_prefix(text)
+        text = mark_translation(with_prefix(text))
         remember_own(text, "")
         return display_via_gamestate(text)
     end
@@ -372,10 +442,10 @@ local function broadcast_relay(text)
         sender = original
         text = text:gsub("^[^:]+:%s*", "", 1)
     end
-    return send_chat(sender, with_prefix(text), 0)
+    return send_chat(sender, mark_translation(with_prefix(text)), 0)
 end
 
---- 他人（別のホスト）が流した中継行か。
+--- 他人（別のホスト）が流した中継行か。v0.8.5 までの版は印を付けずに流すので、形で見分ける。
 --- 中継行は「発言者名: 訳 / 訳 / 訳」の形でホストの名前で届く。行頭の名前が少し前に
 --- 喋った人で、かつ本文が複数の訳を区切りでつないだものだけを中継行とみなす。
 --- 区切りを見ないと「Karl: 了解」のような普通の返事まで捨ててしまう。
@@ -423,7 +493,7 @@ local function request_outgoing(sender, text)
     U.dbg("outgoing detected: %s", text)
     IPC.request("out", sender, text, function(_, outtext)
         if outtext == "" or not State.enabled then return end
-        U.in_game_thread(function() send_chat(sender, with_prefix(outtext), 0) end)
+        U.in_game_thread(function() send_chat(sender, mark_translation(with_prefix(outtext)), 0) end)
     end)
 end
 
@@ -446,7 +516,7 @@ local function request_incoming(sender, text)
 end
 
 --- 名前が分かっているときの振り分け。自分の名前の発言は、実際に自分が打った合図
---- （on_outgoing）が残っているときだけ自分の発言とみなす。名前だけで決めると、
+--- （on_chat_box_send）が残っているときだけ自分の発言とみなす。名前だけで決めると、
 --- 同じ名前の隊員の発言まで自分の発言として訳して送ってしまう
 local function route_message(sender, text)
     local me = get_player_name()
@@ -473,6 +543,12 @@ local function single_sender(candidates)
     return only
 end
 
+local function learn_name(name)
+    State.player_name = name
+    IPC.send("NAME", name)
+    U.dbg("your name: %s", name)
+end
+
 --- 名前が分からないときに集めた発言から、自分を決めて振り分ける。ゲームスレッドから呼ぶ。
 --- 送信者が1人だけならそれが自分。複数いたら（自分の戻りより先に他の隊員の発言が
 --- 届いた）どれが自分か分からないので、名前は覚えず、すべて他の隊員の発言として扱う。
@@ -486,9 +562,7 @@ local function decide_name(candidates)
             for _, c in ipairs(candidates) do request_incoming(c.sender, c.text) end
             return
         end
-        State.player_name = only
-        IPC.send("NAME", only)
-        U.dbg("your name: %s", only)
+        learn_name(only)
     end
     -- 候補を集め始めたときに合図を1つ使っているので、自分の最初の発言にはそれを当てる
     local me, used = get_player_name(), false
@@ -525,8 +599,13 @@ local function on_incoming(Context, MsgParam)
 
         if take_own_echo(sender, text) then return end
 
-        if has_prefix(text) or is_relay_line(sender, text) then
-            U.dbg("relay line, not translating: %s", text)
+        if has_prefix(text) or is_marked_translation(text) or is_relay_line(sender, text) then
+            U.dbg("already a translation, not translating: %s", text)
+            return
+        end
+        if mtype == 0 and not is_dwarf(Context:get(), sender) then
+            U.log_once("not a dwarf: " .. sender, "Ignoring chat lines from %q: no dwarf here has "
+                  .. "that name, so another mod is probably posting them", sender)
             return
         end
         if sender ~= "" then
@@ -538,8 +617,8 @@ local function on_incoming(Context, MsgParam)
             return
         end
 
-        -- 名前がまだ分からない。自分が打った直後（合図が残っている）なら、この発言は
-        -- 自分の発言の戻りかもしれないが、戻りより先に他の隊員の発言が届くこともある。
+        -- 名前がまだ分からない（on_chat_box_send で読めなかった）。自分が打った直後（合図が残っている）
+        -- なら、この発言は自分の発言の戻りかもしれないが、戻りより先に他の隊員の発言が届くこともある。
         -- すぐには決めず、しばらく集めてから decide_name で決める
         if State.name_candidates ~= nil then
             State.name_candidates[#State.name_candidates + 1] = { sender = sender, text = text }
@@ -556,14 +635,40 @@ local function on_incoming(Context, MsgParam)
     if not ok then U.dbg("on_incoming error: %s", tostring(err)) end
 end
 
---- The chat box calls GetChatSenderType on this PC right before it sends (Enter, not empty).
---- As a client, Server_NewMessage runs only on the host's PC, so on_outgoing never fires here.
-local function on_chat_box_send()
+--- チャット欄が、送信する直前に自分の PC で呼ぶ関数（Enter を押し、空でないときだけ）。
+--- クライアントのとき Server_NewMessage はホストの PC でしか実行されず、on_outgoing が
+--- 発火しないので、こちらを「自分が今送った」合図にする。
+---
+--- ゲームは、名札（宇宙リグの隊員の表示・Tab の一覧）を作るときにも、そこに出す隊員それぞれの
+--- PlayerState に対してこれを呼ぶ。区別しないと、そのあとに話した隊員を自分と取り違えるので、
+--- 他の隊員の分は無視する。自分の名札でも呼ばれるので、ホストでは、すぐあとに送信のフック
+--- （on_outgoing）が続いたときだけ合図にする。クライアントでは送信のフックが発火せず見分けられない。
+--- 自分の名前もここで読む（翻訳が OFF のあいだも。名前が無いと、オーバーレイから打った文が
+--- 空の送信者名で届き、相手の MOD に捨てられる）。PlayerState は今まさに関数を呼ばれているので、
+--- 辿って探したものと違って、消えている心配が無い。
+--- ⚠ 名前は GetPlayerName() では読まない。UE4SS v3.0.1 では、関数が返した文字列を読むと落ちる
+local function on_chat_box_send(Context)
+    local ok, name = pcall(function()
+        local state = Context:get()
+        -- 持ち主は、他の隊員の分だと、クライアントでは無く、ホストでは自分の PC で操作していない
+        if not is_local_controller(state.Owner) then return "" end
+        return state.PlayerNamePrivate:ToString()
+    end)
+    if ok then
+        if name == "" then return end
+        if name ~= get_player_name() then learn_name(name) end
+    end
     if not State.enabled then return end
+    if is_host() then
+        State.chat_box_at = State.now
+        return
+    end
     State.local_sends[#State.local_sends + 1] = State.now
-    State.chat_box_cue = true
 end
 
+--- 自分の PC から発言が送られた（発火するのはホストのときだけ）。ほかの MOD が送った行でも
+--- 発火するので、チャット欄のフック（on_chat_box_send）の直後のときだけ「自分が打った」合図にする。
+--- そのフックを登録できなかったときは、いつも合図にする。
 --- ⚠ このフックでは FString 引数(Sender/Text)に絶対に触らないこと。
 local function on_outgoing(Context)
     if State.sending then return end
@@ -573,10 +678,10 @@ local function on_outgoing(Context)
         local pc = Context:get()
         if not is_local_controller(pc) then return end
         State.pc = pc
-        -- When hosting, both hooks fire for one message: count it once
-        if State.chat_box_cue then
-            State.chat_box_cue = false
-            return
+        if State.chat_box_hooked then
+            local at = State.chat_box_at
+            State.chat_box_at = nil
+            if at == nil or State.now - at > CHAT_BOX_SEND_MS then return end
         end
         State.local_sends[#State.local_sends + 1] = State.now
     end)
@@ -601,9 +706,11 @@ local function gc_own_sent()
     end
 end
 
+-- オーバーレイの入力欄から打った文。3番目の項目が "1" なら、その文の訳
 IPC.on("SAY", function(fields)
     local text = fields[2] or ""
     if text == "" then return end
+    if fields[3] == "1" then text = mark_translation(text) end
     U.in_game_thread(function() send_chat(get_player_name(), text, 0) end)
 end)
 
@@ -642,7 +749,8 @@ IPC.on("DIAG", function()
     end)
 end)
 
---- 診断用。Server_NewMessage を「自分で呼んだ」印を付けずに叩くので、実際にチャットを打ったときと同じ経路(on_outgoing)を通る。
+--- 診断用。Server_NewMessage を「自分で呼んだ」印を付けずに叩く。自分の名前なら自分が打った合図も
+--- 立て、ほかの名前なら隊員とみなすので、チャット欄から打ったときと同じように訳される。
 IPC.on("SIMSAY", function(fields)
     local text = fields[2] or ""
     if text == "" then return end
@@ -655,6 +763,11 @@ IPC.on("SIMSAY", function(fields)
             return
         end
         U.log("SIMSAY: sender=%q text=%q", sender, text)
+        if sender == get_player_name() then
+            State.local_sends[#State.local_sends + 1] = State.now
+        else
+            State.sim_names[U.trim(sender)] = true
+        end
         local ok, err = pcall(function()
             pc:Server_NewMessage(sender, text, 0)
         end)
@@ -689,7 +802,8 @@ local function init()
 
     safe_hook("/Script/FSD.FSDGameState:ClientNewMessage", on_incoming)
     safe_hook("/Script/FSD.FSDPlayerController:Server_NewMessage", on_outgoing)
-    safe_hook("/Script/FSD.FSDPlayerState:GetChatSenderType", on_chat_box_send)
+    State.chat_box_hooked =
+        safe_hook("/Script/FSD.FSDPlayerState:GetChatSenderType", on_chat_box_send)
 
     if type(RegisterKeyBind) == "function" and Key and Cfg.hotkey and Key[Cfg.hotkey.toggle] then
         RegisterKeyBind(Key[Cfg.hotkey.toggle], function()
@@ -718,8 +832,8 @@ local function init()
             IPC.check_alive()
             IPC.beat(MOD_VERSION)
             IPC.expire_pending(State.now)
-            -- The hooks change these lists on the game thread. Pruning them from this
-            -- thread at the same time broke local_sends, and typed lines were dropped
+            -- 同じ一覧をフック（ゲームスレッド）も書き換えるので、片付けもゲームスレッドで行う。
+            -- ここで直接呼ぶと同時に書き換わって local_sends に穴が空き、自分の発言が訳されなくなる
             U.in_game_thread(gc_own_sent)
         end
     end)
