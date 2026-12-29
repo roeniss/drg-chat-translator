@@ -54,7 +54,7 @@ from translate import (  # noqa: E402
     set_user_agent,
 )
 
-VERSION = "0.8.3-fork.1"
+VERSION = "0.8.3-fork.2"
 set_user_agent(f"DRGTranslate/{VERSION}")
 log = logging.getLogger("drgtl")
 
