@@ -12,6 +12,7 @@
 | Translations in progress when F9 turns it off | May still appear | Dropped |
 | Your messages occasionally left untranslated | Happens | Fixed |
 | Translating with Claude Haiku 5.5 | Sometimes adds an unneeded English note after the translation | Translation only ³ |
+| The same line from the same dwarf again within 10 seconds | Handled every time | Translated once |
 | `ggs` `gg wp` `glhf` `r` `rdy` `nt` | Skipped | Translated |
 | `hi` `hello` | Translated | Skipped |
 | These glossary rules | Others' messages only | Your messages too |
