@@ -9,6 +9,7 @@
 | Others' messages in someone else's room | Only you see the translation | Can be sent to everyone ¹ |
 | Mark in front of translations | None | Optional, e.g. `[AutoTranslate]` ² |
 | Translations in progress when F9 turns it off | May still appear | Dropped |
+| F9 ON/OFF notice while you host others | Not shown | Shown only to you |
 | `ggs` `gg wp` `glhf` `r` `rdy` `nt` | Skipped | Translated |
 | `hi` `hello` | Translated | Skipped |
 | These glossary rules | Others' messages only | Your messages too |
