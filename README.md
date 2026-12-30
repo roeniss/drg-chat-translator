@@ -14,6 +14,8 @@
 | `hi` `hello` | 번역함 | 번역 안 함 |
 | 위와 같은 용어집 규칙 | 남의 말에만 적용 | 내 말에도 적용 |
 | `run` 이 "뛰어!"라는 뜻일 때 | "런"(미션 한 판)으로 번역 | "뛰어"로 번역 |
+| `tenzzi님` 처럼 닉네임에 붙은 말 (Claude / OpenAI) | 그대로 남을 수 있음 | 번역해서 다른 언어에 한글이 안 남음 |
+| 내 말의 번역이 원문과 똑같을 때 | 한 번 더 보냄 | 안 보냄 |
 
 ¹ ² 은 설정을 직접 바꿔야 켜집니다.
 
@@ -21,6 +23,8 @@
 2. `config.lua` 에서 `M.translation_prefix = "[AutoTranslate] "`
 
 `settings.ini` 는 `DRGTranslate.exe` 옆에, `config.lua` 는 게임 폴더의 `FSD\Binaries\Win64` 아래 `Mods\DRGTranslate\Scripts` (UE4SS 버전에 따라 `ue4ss\Mods\DRGTranslate\Scripts`) 에 있습니다.
+
+MOD 가 업데이트되면 `config.lua` 는 새 파일로 바뀝니다. 직접 고친 값은 다시 넣어 주세요 (이전 파일은 `Mods\DRGTranslate.bak` 에 남습니다).
 
 ## 설치
 

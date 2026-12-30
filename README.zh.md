@@ -14,6 +14,8 @@
 | `hi` `hello` | 翻译 | 不翻译 |
 | 上述词汇表规则 | 只用于别人的话 | 也用于自己的话 |
 | 表示“快跑！”的 `run` | 当作“一局任务”来翻译 | 翻译成“快跑” |
+| 像 `tenzzi님` 这样接在昵称后的词（Claude / OpenAI） | 可能原样保留 | 会翻译，其他语言中不残留韩文 |
+| 自己消息的译文与原文相同时 | 再发送一次 | 不发送 |
 
 ¹ ² 需要自己修改设置才会启用。
 
@@ -21,6 +23,8 @@
 2. 在 `config.lua` 中设置 `M.translation_prefix = "[AutoTranslate] "`
 
 `settings.ini` 与 `DRGTranslate.exe` 在同一文件夹。`config.lua` 在游戏文件夹 `FSD\Binaries\Win64` 下的 `Mods\DRGTranslate\Scripts`（视 UE4SS 版本，也可能是 `ue4ss\Mods\DRGTranslate\Scripts`）。
+
+MOD 更新时 `config.lua` 会被新文件替换。请重新填入自己改过的值（旧文件保留在 `Mods\DRGTranslate.bak`）。
 
 ## 安装
 

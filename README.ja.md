@@ -14,6 +14,8 @@
 | `hi` `hello` | 訳す | 訳さない |
 | 上のような用語集のルール | 他の人の発言だけ | 自分の発言にも適用 |
 | 「逃げろ！」という意味の `run` | ミッション1回の「ラン」と訳す | 「逃げろ・急げ」と訳す |
+| `tenzzi님` のように名前に付いた言葉（Claude / OpenAI） | そのまま残ることがある | 訳すので、他の言語にハングルが残らない |
+| 自分の発言の訳が原文と同じとき | もう一度送る | 送らない |
 
 ¹ ² は、設定を自分で変えると有効になります。
 
@@ -21,6 +23,8 @@
 2. `config.lua` で `M.translation_prefix = "[AutoTranslate] "`
 
 `settings.ini` は `DRGTranslate.exe` と同じ場所にあります。`config.lua` はゲームフォルダの `FSD\Binaries\Win64` の下の `Mods\DRGTranslate\Scripts`（UE4SS のバージョンによっては `ue4ss\Mods\DRGTranslate\Scripts`）にあります。
+
+MOD が更新されると `config.lua` は新しいファイルに置き換わります。自分で変えた値は入れ直してください（前のファイルは `Mods\DRGTranslate.bak` に残ります）。
 
 ## インストール
 

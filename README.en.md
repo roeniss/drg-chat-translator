@@ -14,6 +14,8 @@
 | `hi` `hello` | Translated | Skipped |
 | These glossary rules | Others' messages only | Your messages too |
 | `run` meaning "flee!" | Read as a mission run | Translated as "flee" |
+| Words attached to a nickname, e.g. `tenzzi님` (Claude / OpenAI) | May stay as they are | Translated, so no Korean letters remain in other languages |
+| A translation of your message that is identical to what you typed | Sent again | Not sent |
 
 ¹ ² have to be turned on in the settings:
 
@@ -21,6 +23,8 @@
 2. `M.translation_prefix = "[AutoTranslate] "` in `config.lua`
 
 `settings.ini` is next to `DRGTranslate.exe`. `config.lua` is in the game folder, under `FSD\Binaries\Win64`, in `Mods\DRGTranslate\Scripts` (`ue4ss\Mods\DRGTranslate\Scripts` with some UE4SS versions).
+
+An update of the MOD replaces `config.lua`. Set your own values again (the old file stays in `Mods\DRGTranslate.bak`).
 
 ## Install
 
